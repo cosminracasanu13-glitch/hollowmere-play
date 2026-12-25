@@ -51,7 +51,8 @@ button.quiet { background: #0b0d12b0; color: #e8dcc0; box-shadow: inset 0 0 0 1p
 // What is saved on the phone is unlocked, so the password is asked for once per phone.
 const vault = (() => {
 	const CACHE = 'hollowmere';
-	const TRIES = 4;
+	const TRIES = 6;        // In a row, without a single byte.
+	const QUIET = 12000;    // A connection that says nothing for this long is given up for a new one.
 	const $ = (id) => document.getElementById(id);
 	const megabytes = (bytes) => Math.max(1, Math.round(bytes / 1e6));
 	const weight = (files) => files.reduce((total, file) => total + file.packed, 0);
@@ -166,29 +167,82 @@ const vault = (() => {
 		return response.json();
 	};
 
-	/** One file from the host, unlocked. */
-	const download = async (file, key, onBytes = () => {}, signal = undefined) => {
-		for (let attempt = 1; ; attempt++) {
-			let got = 0;
-			try {
-				const response = await fetch(address(file.from), { cache: 'no-store', signal });
-				if (!response.ok) throw new Error(`${file.from}: ${response.status}`);
-				const packed = new Uint8Array(file.packed);
-				const reader = response.body.getReader();
-				for (;;) {
-					const { done, value } = await reader.read();
-					if (done) break;
-					packed.set(value, got);  // Throws if there is more than there should be.
-					got += value.length;
-					onBytes(value.length);
+	// Phones close apps without asking. What has arrived of a file is put away when the game
+	// goes out of sight, so that the next start goes on from there.
+	const underway = new Set();
+	const partOf = (file) => address(`part-of-${file.from}`);
+	document.addEventListener('visibilitychange', () => {
+		if (document.visibilityState === 'hidden') for (const putAway of underway) putAway();
+	});
+
+	/** One file from the host, unlocked. onBytes hears how many more there are, or fewer. */
+	const download = async (file, key, onBytes = () => {}, signal = undefined, cache = undefined) => {
+		const packed = new Uint8Array(file.packed);
+		let got = 0;
+		const start = (bytes) => {
+			onBytes(bytes - got);
+			got = bytes;
+		};
+		const earlier = await cache?.match(partOf(file)).then((held) => held?.arrayBuffer()).catch(() => null);
+		if (earlier && earlier.byteLength <= file.packed) {
+			packed.set(new Uint8Array(earlier));
+			start(earlier.byteLength);
+		}
+		const putAway = () => {
+			if (cache && got) cache.put(partOf(file), new Response(packed.slice(0, got))).catch(console.warn);
+		};
+		underway.add(putAway);
+		try {
+			for (let failed = 0; ;) {
+				const before = got;
+				const call = new AbortController();
+				const end = () => call.abort(signal.reason);
+				signal?.addEventListener('abort', end);
+				let clock = 0;
+				const listen = () => {
+					clearTimeout(clock);
+					clock = setTimeout(() => call.abort(new Error(`${file.from}: the connection went quiet`)), QUIET);
+				};
+				try {
+					signal?.throwIfAborted();
+					if (got < file.packed) {
+						listen();
+						const response = await fetch(address(file.from), { cache: 'no-store', signal: call.signal, headers: got ? { Range: `bytes=${got}-` } : {} });
+						if (!response.ok) throw Object.assign(new Error(`${file.from}: ${response.status}`), { gone: response.status === 404 });
+						if (got && response.status !== 206) start(0);  // This host only sends whole files.
+						const reader = response.body.getReader();
+						for (;;) {
+							const { done, value } = await reader.read();
+							if (done) break;
+							listen();
+							packed.set(value, got);  // Throws if there is more than there should be.
+							start(got + value.length);
+						}
+						clearTimeout(clock);
+						if (got !== file.packed) throw new Error(`${file.from} arrived cut short`);
+					}
+					try {
+						return await decrypt(key, packed.subarray(0, 12), packed.subarray(12));  // Throws if a single bit is wrong.
+					} catch (error) {
+						start(0);
+						cache?.delete(partOf(file)).catch(console.warn);
+						throw error;
+					}
+				} catch (error) {
+					failed = got > before ? 1 : failed + 1;
+					if (failed >= TRIES || error.gone || signal?.aborted) {
+						putAway();
+						throw error;
+					}
+					console.warn(error);
+					await new Promise((resolve) => setTimeout(resolve, 1000 * failed));
+				} finally {
+					clearTimeout(clock);
+					signal?.removeEventListener('abort', end);
 				}
-				if (got !== file.packed) throw new Error(`${file.from} arrived cut short`);
-				return await decrypt(key, packed.subarray(0, 12), packed.subarray(12));  // Throws if a single bit is wrong.
-			} catch (error) {
-				onBytes(-got);
-				if (attempt === TRIES || signal?.aborted) throw error;
-				await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
 			}
+		} finally {
+			underway.delete(putAway);
 		}
 	};
 
@@ -199,9 +253,10 @@ const vault = (() => {
 		return files.filter((file) => !held.has(address(file.name)));
 	};
 
-	const put = async (cache, file, key, ...more) => {
-		const bytes = await download(file, key, ...more);
+	const put = async (cache, file, key, onBytes, signal) => {
+		const bytes = await download(file, key, onBytes, signal, cache);
 		await cache.put(address(file.name), new Response(bytes, { headers: { 'Content-Type': file.type, 'Content-Length': String(bytes.length) } }));
+		await cache.delete(partOf(file));
 	};
 
 	/** Downloads what isn't saved yet. What did arrive stays, so a second try goes on from there. */
@@ -232,25 +287,47 @@ const vault = (() => {
 		stop.signal.throwIfAborted();
 	};
 
-	/** Goes on asking until it works. */
-	const insist = async (what, size = 0) => {
-		for (;;) {
+	/** Goes on asking until it works. A file that is gone means that a newer version came out
+	 *  during the download, so then it first starts over without asking. */
+	const insist = async (what, size = () => 0) => {
+		for (let gone = 0; ;) {
 			try {
 				return await what();
 			} catch (error) {
 				console.error(error);
+				if (error.gone && gone++ < 3) {
+					await new Promise((resolve) => setTimeout(resolve, 3000));
+					continue;
+				}
 				bar(null);
 				note(error.name === 'QuotaExceededError'
-					? `There isn’t enough free space. The game needs about ${megabytes(size)} MB.`
+					? `There isn’t enough free space. The game needs about ${megabytes(size())} MB.`
 					: 'The download stopped. Check your connection. It goes on from where it was.');
-				await ask('Try again');
+				// By itself too, once there is a connection again or the player is back.
+				const again = new AbortController();
+				await Promise.race([ask('Try again'), new Promise((resolve) => {
+					addEventListener('online', resolve, { signal: again.signal });
+					document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') resolve(); }, { signal: again.signal });
+				})]);
+				again.abort();
+				$('choices').replaceChildren();
 			}
 		}
+	};
+
+	/** Keeps the screen on, where the phone lets it: a phone that locks itself stops the download. */
+	const stayAwake = () => {
+		const hold = () => {
+			if (document.visibilityState === 'visible') navigator.wakeLock?.request('screen').catch(() => {});
+		};
+		document.addEventListener('visibilitychange', hold);
+		hold();
 	};
 
 	/** Saves the newest version and opens it. The page goes last: until then an older one still works. */
 	const install = async (title) => {
 		await navigator.storage?.persist?.().catch(() => false);
+		stayAwake();
 		const cache = await caches.open(CACHE);
 		let key = null;
 		let size = 0;
@@ -266,7 +343,7 @@ const vault = (() => {
 			for (const request of await cache.keys()) {
 				if (!keep.has(request.url)) await cache.delete(request);
 			}
-		}, size);
+		}, () => size);
 		location.reload();
 		await new Promise(() => {});
 	};
