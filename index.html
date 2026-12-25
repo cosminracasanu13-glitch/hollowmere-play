@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hollowmere</title>
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<!-- The only page of the locked game that anyone can read. It holds nothing of the game. -->
+<style>
+html, body { height: 100%; margin: 0; background: #0b0d12; }
+main { box-sizing: border-box; min-height: 100%; display: grid; place-content: center; justify-items: center; gap: 18px; padding: 24px; text-align: center; color: #e8dcc0; font: 17px/1.5 Georgia, "Times New Roman", serif; }
+h1 { margin: 0; letter-spacing: .06em; font-size: clamp(40px, 11vmin, 72px); font-weight: 400; line-height: 1.05; }
+p { margin: 0; max-width: 30em; }
+[hidden] { display: none !important; }
+#bar { width: min(280px, 70vw); height: 6px; border-radius: 3px; background: #ffffff1f; overflow: hidden; }
+#fill { width: 0; height: 100%; background: #e0893f; }
+/* What web/vault.js shows under the note, on the door and on the game's page. */
+button { min-height: 48px; padding: 0 28px; border: 0; border-radius: 6px; background: #e0893f; color: #1a0f08; font: 17px/1.5 Georgia, "Times New Roman", serif; }
+button:disabled { opacity: .6; }
+button.quiet { background: #0b0d12b0; color: #e8dcc0; box-shadow: inset 0 0 0 1px #e8dcc060; }
+#choices, #choices form { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
+#password { box-sizing: border-box; width: min(100%, 22em); flex: 1 0 100%; height: 48px; padding: 0 14px; border: 1px solid #e8dcc060; border-radius: 6px; background: #05060a; color: #e8dcc0; font: 16px/1.3 monospace; touch-action: auto; -webkit-user-select: text; user-select: text; }
+
+</style>
+<meta name="apple-mobile-web-app-title" content="Hollowmere">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+</head>
+<body>
+<main>
+	<h1>Hollowmere</h1>
+	<p id="note" role="status">One moment…</p>
+	<div id="bar" hidden><div id="fill"></div></div>
+	<div id="choices"></div>
+</main>
+<script>
+// Opens the locked game and saves it on the phone. Every file on the host but the door
+// (web/door.html), web/sw.js, the icons and version.json is encrypted, the names of the
+// lands and the game's own page too. Goes into both the door and the game's page.
+//
+// How it is locked (web/make_offline.py does the other half):
+// - All files are encrypted with one random key, AES-256-GCM, 12 bytes of IV in front.
+// - That key is sealed for the public half of a key pair (ECDH on P-256, HKDF, AES-GCM).
+// - The private half is in version.json too, itself encrypted with the password, which is
+//   stretched with PBKDF2. Whoever builds the game never learns the password: web/lock.html
+//   makes the pair where the password is typed.
+// What is saved on the phone is unlocked, so the password is asked for once per phone.
+const vault = (() => {
+	const CACHE = 'hollowmere';
+	const TRIES = 4;
+	const $ = (id) => document.getElementById(id);
+	const megabytes = (bytes) => Math.max(1, Math.round(bytes / 1e6));
+	const weight = (files) => files.reduce((total, file) => total + file.packed, 0);
+	const address = (name) => new URL(name, document.baseURI).href;
+	const bytesOf = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+
+	const note = (text) => { $('note').textContent = text; };
+	const bar = (part) => {
+		$('bar').hidden = part === null;
+		$('fill').style.width = (part ?? 0) * 100 + '%';
+	};
+	/** Shows buttons under the note and resolves with the number of the one tapped. */
+	const ask = (...labels) => new Promise((resolve) => {
+		$('choices').replaceChildren(...labels.map((label, i) => {
+			const button = document.createElement('button');
+			button.textContent = label;
+			if (i) button.className = 'quiet';
+			button.addEventListener('click', () => {
+				$('choices').replaceChildren();
+				resolve(i);
+			});
+			return button;
+		}));
+	});
+
+	// The opened key stays on the phone, in a form that no script can read out, so that
+	// updates don't ask for the password again. If it can't be kept, they do.
+	const kept = async (mode, use) => {
+		const settled = (request) => new Promise((resolve, reject) => {
+			request.onsuccess = () => resolve(request.result);
+			request.onerror = () => reject(request.error);
+		});
+		const opening = indexedDB.open('hollowmere-key', 1);
+		opening.onupgradeneeded = () => opening.result.createObjectStore('keys');
+		const db = await settled(opening);
+		try {
+			return await settled(use(db.transaction('keys', mode).objectStore('keys')));
+		} finally {
+			db.close();
+		}
+	};
+
+	const decrypt = async (key, iv, box) => new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, box));
+
+	const unlock = async ({ lock, seal }, password) => {
+		const typed = await crypto.subtle.importKey('raw', new TextEncoder().encode(password.normalize('NFKC').trim().replace(/\s+/g, ' ')), 'PBKDF2', false, ['deriveKey']);
+		const stretched = await crypto.subtle.deriveKey(
+			{ name: 'PBKDF2', hash: 'SHA-256', salt: bytesOf(lock.salt), iterations: lock.iterations },
+			typed, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+		const half = await decrypt(stretched, bytesOf(lock.iv), bytesOf(lock.box)).catch(() => null);
+		if (!half) return null;
+		const curve = { name: 'ECDH', namedCurve: 'P-256' };
+		const mine = await crypto.subtle.importKey('pkcs8', half, curve, false, ['deriveBits']);
+		const theirs = await crypto.subtle.importKey('raw', bytesOf(seal.public), curve, false, []);
+		const shared = await crypto.subtle.importKey('raw', await crypto.subtle.deriveBits({ name: 'ECDH', public: theirs }, mine, 256), 'HKDF', false, ['deriveKey']);
+		const sealing = await crypto.subtle.deriveKey(
+			{ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(), info: new TextEncoder().encode('hollowmere') },
+			shared, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+		return crypto.subtle.importKey('raw', await decrypt(sealing, bytesOf(seal.iv), bytesOf(seal.box)), 'AES-GCM', false, ['decrypt']);
+	};
+
+	const askPassword = (latest) => new Promise((resolve) => {
+		const form = document.createElement('form');
+		const field = document.createElement('input');
+		const show = document.createElement('button');
+		const go = document.createElement('button');
+		Object.assign(field, { type: 'password', id: 'password', autocomplete: 'current-password', autocapitalize: 'none', spellcheck: false });
+		field.setAttribute('aria-label', 'Password');
+		Object.assign(show, { type: 'button', className: 'quiet', textContent: 'Show' });
+		Object.assign(go, { type: 'submit', textContent: 'Unlock' });
+		show.addEventListener('click', () => {
+			field.type = field.type === 'password' ? 'text' : 'password';
+			show.textContent = field.type === 'password' ? 'Show' : 'Hide';
+		});
+		form.append(field, show, go);
+		form.addEventListener('submit', async (event) => {
+			event.preventDefault();
+			if (!field.value.trim()) return;
+			go.disabled = true;
+			note('Unlocking…');
+			const key = await unlock(latest, field.value).catch((error) => { console.error(error); return null; });
+			go.disabled = false;
+			if (!key) {
+				note('That isn’t the password. Check each letter and try again.');
+				return;
+			}
+			field.value = '';
+			field.blur();
+			$('choices').replaceChildren();
+			resolve(key);
+		});
+		$('choices').replaceChildren(form);
+	});
+
+	const heldKey = async (latest) => {
+		const held = await kept('readonly', (store) => store.get('key')).catch(() => null);
+		return held?.id === latest.id ? held.key : null;
+	};
+	const keyFor = async (latest) => {
+		const held = await heldKey(latest);
+		if (held) return held;
+		bar(null);
+		note('Type your password. This phone asks for it only once.');
+		const key = await askPassword(latest);
+		await kept('readwrite', (store) => store.put({ id: latest.id, key }, 'key')).catch(console.warn);
+		return key;
+	};
+
+	const latest = async (patience = 15000) => {
+		const response = await fetch(address('version.json'), { cache: 'no-store', signal: AbortSignal.timeout(patience) });
+		if (!response.ok) throw new Error(`version.json: ${response.status}`);
+		return response.json();
+	};
+
+	/** One file from the host, unlocked. */
+	const download = async (file, key, onBytes = () => {}, signal = undefined) => {
+		for (let attempt = 1; ; attempt++) {
+			let got = 0;
+			try {
+				const response = await fetch(address(file.from), { cache: 'no-store', signal });
+				if (!response.ok) throw new Error(`${file.from}: ${response.status}`);
+				const packed = new Uint8Array(file.packed);
+				const reader = response.body.getReader();
+				for (;;) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					packed.set(value, got);  // Throws if there is more than there should be.
+					got += value.length;
+					onBytes(value.length);
+				}
+				if (got !== file.packed) throw new Error(`${file.from} arrived cut short`);
+				return await decrypt(key, packed.subarray(0, 12), packed.subarray(12));  // Throws if a single bit is wrong.
+			} catch (error) {
+				onBytes(-got);
+				if (attempt === TRIES || signal?.aborted) throw error;
+				await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+			}
+		}
+	};
+
+	const catalog = async ({ catalog: file }, key) => JSON.parse(new TextDecoder().decode(await download(file, key)));
+
+	const missingFrom = async (cache, files) => {
+		const held = new Set((await cache.keys()).map((request) => request.url));
+		return files.filter((file) => !held.has(address(file.name)));
+	};
+
+	const put = async (cache, file, key, ...more) => {
+		const bytes = await download(file, key, ...more);
+		await cache.put(address(file.name), new Response(bytes, { headers: { 'Content-Type': file.type, 'Content-Length': String(bytes.length) } }));
+	};
+
+	/** Downloads what isn't saved yet. What did arrive stays, so a second try goes on from there. */
+	const save = async (cache, files, key, title) => {
+		const wanted = await missingFrom(cache, files);
+		const total = weight(files);
+		let done = total - weight(wanted);
+		const show = (bytes) => {
+			done += bytes;
+			note(`${title} ${megabytes(done)} of ${megabytes(total)} MB. Keep this open.`);
+			bar(done / total);
+		};
+		show(0);
+		// Two at a time: quick enough, and never more than two files in the phone's memory.
+		// If one fails for good, the other stops too, before the note says so.
+		const stop = new AbortController();
+		const next = async () => {
+			try {
+				for (let file = wanted.shift(); file && !stop.signal.aborted; file = wanted.shift()) {
+					await put(cache, file, key, show, stop.signal);
+				}
+			} catch (error) {
+				stop.abort(error);
+				throw error;
+			}
+		};
+		await Promise.allSettled([next(), next()]);
+		stop.signal.throwIfAborted();
+	};
+
+	/** Goes on asking until it works. */
+	const insist = async (what, size = 0) => {
+		for (;;) {
+			try {
+				return await what();
+			} catch (error) {
+				console.error(error);
+				bar(null);
+				note(error.name === 'QuotaExceededError'
+					? `There isn’t enough free space. The game needs about ${megabytes(size)} MB.`
+					: 'The download stopped. Check your connection. It goes on from where it was.');
+				await ask('Try again');
+			}
+		}
+	};
+
+	/** Saves the newest version and opens it. The page goes last: until then an older one still works. */
+	const install = async (title) => {
+		await navigator.storage?.persist?.().catch(() => false);
+		const cache = await caches.open(CACHE);
+		let key = null;
+		let size = 0;
+		await insist(async () => {
+			const newest = await latest();
+			key = await keyFor(newest);
+			const { files } = await catalog(newest, key);
+			size = weight(files);
+			await save(cache, files.filter((file) => file.name !== './'), key, title);
+			await put(cache, files.find((file) => file.name === './'), key);
+			await navigator.serviceWorker.ready;
+			const keep = new Set(files.map((file) => address(file.name)));
+			for (const request of await cache.keys()) {
+				if (!keep.has(request.url)) await cache.delete(request);
+			}
+		}, size);
+		location.reload();
+		await new Promise(() => {});
+	};
+
+	return { CACHE, address, ask, bar, catalog, heldKey, install, latest, megabytes, missingFrom, note, weight };
+})();
+
+(async () => {
+	if (!('caches' in window && 'serviceWorker' in navigator && crypto.subtle)) {
+		vault.note('This browser can’t keep the game. On an iPhone, open this address in Safari, not in a private tab.');
+		return;
+	}
+	await navigator.serviceWorker.register('sw.js');
+	// In Safari on a phone: a Home Screen app keeps its own files, so save them there.
+	if (navigator.standalone === false) {
+		vault.note('Tap Share, then Add to Home Screen. Then open Hollowmere from its new icon while you are still on Wi-Fi.');
+		return;
+	}
+	await vault.install('Saving the game…');
+})().catch((error) => {
+	console.error(error);
+	vault.note(`Something went wrong: ${error.message}`);
+});
+</script>
+</body>
+</html>
